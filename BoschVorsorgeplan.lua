@@ -25,7 +25,7 @@
 --
 
 WebBanking{
-  version     = 1.00,
+  version     = 1.01,
   url         = "https://www.boschvorsorgeplan.de/",
   services    = { "Bosch Vorsorgeplan" },
   description = "Bosch Vorsorgeplan (bAV)"
@@ -34,13 +34,30 @@ WebBanking{
 local connection = Connection()
 connection.language = "de-DE"
 
-local allowedHost    = "www.boschvorsorgeplan.de"
-local baseUrl        = "https://" .. allowedHost
-local loginPageUrl    = baseUrl .. "/portal/web/bosch/home"
-local overviewPageUrl = baseUrl .. "/portal/group/bosch/beitragsubersicht"
-local profilePageUrl  = baseUrl .. "/portal/group/bosch/account"
-local postfachPageUrl = baseUrl .. "/portal/group/bosch/postfach"
-local logoutUrl       = baseUrl .. "/portal/c/portal/logout"
+-- The portal is served under several Bosch domains (all on the same gateway
+-- and covered by the same Robert Bosch GmbH EV certificate). It moved its
+-- canonical host from www.boschvorsorgeplan.de to www.bosch-bav.de, so the
+-- login form may post to either. Only these hosts are ever contacted.
+local allowedHosts = {
+  ["www.boschvorsorgeplan.de"] = true,
+  ["www.bosch-bav.de"]         = true
+}
+local allowedHostsText = "https://www.boschvorsorgeplan.de oder https://www.bosch-bav.de"
+
+-- Host the session currently lives on. Starts at the original host and
+-- follows the portal to whichever allowed host its login form targets, so the
+-- session cookies set there are sent with every later request.
+local portalHost = "www.boschvorsorgeplan.de"
+
+local function PortalUrl(path)
+  return "https://" .. portalHost .. path
+end
+
+local loginPath    = "/portal/web/bosch/home"
+local overviewPath = "/portal/group/bosch/beitragsubersicht"
+local profilePath  = "/portal/group/bosch/account"
+local postfachPath = "/portal/group/bosch/postfach"
+local logoutPath   = "/portal/c/portal/logout"
 
 -- Carries the second-factor form target from InitializeSession2 step 1 to
 -- step 2 (both calls happen within the same extension run/session).
@@ -105,7 +122,7 @@ end
 -- they are never used verbatim: username/password, the second-factor code and
 -- the session cookies must only ever be sent to the portal itself. Every such
 -- URL is resolved against the page it was found on and then checked to be
--- HTTPS on exactly `allowedHost` - anything else aborts the request.
+-- HTTPS on exactly one of `allowedHosts` - anything else aborts the request.
 local function ResolveUrl(url, pageUrl)
   -- Absolute URL (including non-http schemes, which fail the check below).
   if url:match("^%a[%w+.%-]*:") then
@@ -116,7 +133,7 @@ local function ResolveUrl(url, pageUrl)
     return "https:" .. url
   end
   if url:match("^/") then
-    return baseUrl .. url
+    return (pageUrl:match("^%a[%w+.%-]*://[^/?#]*") or PortalUrl("")) .. url
   end
   local basePath = pageUrl:gsub("#.*$", "")
   -- Fragment-only reference: keep the page URL, including its query string.
@@ -130,7 +147,7 @@ local function ResolveUrl(url, pageUrl)
   return (basePath:gsub("%?.*$", ""):gsub("[^/]*$", "")) .. url
 end
 
--- Returns the validated absolute URL, or nil plus an error message. Callers in
+-- Returns the validated absolute URL and its host, or nil plus an error message. Callers in
 -- the login phase hand that message straight back to MoneyMoney (which shows
 -- it in a dialog); elsewhere it is passed to error().
 local function SecureUrl(url, pageUrl, description)
@@ -153,14 +170,14 @@ local function SecureUrl(url, pageUrl, description)
   -- Reject anything but https, embedded credentials ("https://host@evil.tld")
   -- and any host other than the portal - including look-alikes such as
   -- "www.boschvorsorgeplan.de.evil.tld".
-  local host = authority and authority:lower():gsub(":443$", "") or nil
-  if not scheme or scheme:lower() ~= "https" or authority:find("@", 1, true) or host ~= allowedHost then
+  local host = authority and (authority:lower():gsub(":443$", "")) or nil
+  if not scheme or scheme:lower() ~= "https" or authority:find("@", 1, true) or not allowedHosts[host] then
     return nil, "Unerwartetes Ziel für " .. description .. ": " .. absolute ..
-      ". Erlaubt ist ausschließlich https://" .. allowedHost ..
+      ". Erlaubt ist ausschließlich " .. allowedHostsText ..
       ". Die Anfrage wurde aus Sicherheitsgründen abgebrochen."
   end
 
-  return absolute
+  return absolute, host
 end
 
 -- Relative URLs in a response must be resolved against the document's final
@@ -280,6 +297,7 @@ function InitializeSession2(protocol, bankCode, step, credentials, interactive)
     local username, password = credentials[1], credentials[2]
 
     MM.printStatus("Öffne Login-Seite")
+    local loginPageUrl = PortalUrl(loginPath)
     local content, charset = connection:get(loginPageUrl)
     local html = HTML(content, charset)
 
@@ -288,10 +306,13 @@ function InitializeSession2(protocol, bankCode, step, credentials, interactive)
       return "Das Login-Formular wurde auf der Bosch-Vorsorgeplan-Seite nicht gefunden. Die Seite wurde vermutlich geändert."
     end
 
-    local action, urlError = SecureUrl(form:attr("action"), ResponseBaseUrl(loginPageUrl), "die Anmeldung")
+    local action, actionHost = SecureUrl(form:attr("action"), ResponseBaseUrl(loginPageUrl), "die Anmeldung")
     if not action then
-      return urlError
+      return actionHost
     end
+    -- Continue on the host the login is submitted to: that is where the
+    -- session cookie ends up.
+    portalHost = actionHost
 
     local fields = ReadFormFields(form)
 
@@ -352,7 +373,7 @@ function InitializeSession2(protocol, bankCode, step, credentials, interactive)
     })
 
     MM.printStatus("Prüfe Bestätigungscode")
-    local mfaUrl, urlError = SecureUrl(mfaAction, loginPageUrl, "die Zwei-Faktor-Authentifizierung")
+    local mfaUrl, urlError = SecureUrl(mfaAction, PortalUrl(loginPath), "die Zwei-Faktor-Authentifizierung")
     if not mfaUrl then
       mfaAction, mfaAuthToken = nil, nil
       return urlError
@@ -375,7 +396,7 @@ end
 
 function ListAccounts(knownAccounts)
   MM.printStatus("Rufe Bosch-Personalnummer ab")
-  local content, charset = connection:get(profilePageUrl)
+  local content, charset = connection:get(PortalUrl(profilePath))
   local html = HTML(content, charset)
 
   local accountNumber = FindPersonalnummer(html) or "Bosch-Vorsorgeplan"
@@ -393,6 +414,7 @@ end
 
 function RefreshAccount(account, since)
   MM.printStatus("Rufe Kontostand ab")
+  local overviewPageUrl = PortalUrl(overviewPath)
   local content, charset = connection:get(overviewPageUrl)
   local html = HTML(content, charset)
 
@@ -438,6 +460,7 @@ end
 -- MoneyMoney doesn't already have, identified by their filename.
 function FetchStatements(accounts, knownIdentifiers)
   MM.printStatus("Suche Kontoauszüge im Postfach")
+  local postfachPageUrl = PortalUrl(postfachPath)
   local content, charset = connection:get(postfachPageUrl)
   local html = HTML(content, charset)
 
@@ -461,5 +484,5 @@ function FetchStatements(accounts, knownIdentifiers)
 end
 
 function EndSession()
-  connection:get(logoutUrl)
+  connection:get(PortalUrl(logoutPath))
 end

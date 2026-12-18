@@ -19,7 +19,8 @@ account numbers) first.
 
 - Your username, password, and second-factor code are provided by MoneyMoney
   through its own credential store and are used only to authenticate against
-  `https://www.boschvorsorgeplan.de`. They are never written to disk or
+  the Bosch portal (`https://www.boschvorsorgeplan.de`, which now also serves
+  as `https://www.bosch-bav.de`). They are never written to disk or
   `LocalStorage` by this extension.
 - All portal requests use HTTPS.
 - Only two values are persisted in MoneyMoney's `LocalStorage`: the last
